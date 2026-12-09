@@ -6,5 +6,5 @@
 - Contract: core repo ffuhrnew/samvada (API v1 docs once written; until then `src/samvada/api.py` on main).
   Gaps in the API → note them for the core, don't work around them here.
 - Test: `pip install -e ".[dev]" && pytest`.
-- Shared test containers: TUI uses samvada-two (10.10.10.213:8000). Plan and status: OpenCloud `/samvada/PLAN.md`.
+- Shared test containers: TUI uses samvada-two (10.10.10.213:8000). Status of this repo: OpenCloud `/samvada/samvada-tui.md` (front-end instance space; the core plan lives elsewhere).
 - Known TODOs: shortcuts vs. focused input field, colours/theme, command palette.
