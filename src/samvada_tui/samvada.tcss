@@ -1,0 +1,39 @@
+Screen { background: #000000; color: #dddddd; }
+#topbar { height: 1; background: #1a3a8a; color: white; }
+TabbedContent { height: 1fr; }
+TabPane { padding: 0; }
+Tabs { background: #101010; }
+.panel-title { background: #202020; color: #7aa2ff; width: 100%; text-style: bold; padding: 0 1; }
+.hint { color: #888888; padding: 0 1; }
+
+#convleft { width: 32; border-right: solid #333333; }
+#convright { width: 1fr; }
+#msgs { height: 1fr; padding: 0 1; }
+#compose { dock: bottom; }
+
+#netbar { height: 3; }
+#netbar Select { width: 34; }
+#netbar Input { width: 1fr; }
+#ann { height: 1fr; }
+
+ConfigView { padding: 0 1; }
+ConfigView Input { width: 60; }
+.btnrow { height: auto; }
+.btnrow Button { margin-right: 1; }
+.pluginrow { height: auto; margin-bottom: 1; }
+.pluginrow Switch { margin-right: 2; }
+
+PluginPage { padding: 1 2; }
+.pg-heading { margin-top: 1; color: #7aa2ff; }
+.pg-text { margin-bottom: 1; }
+.pg-form { height: auto; margin-bottom: 1; }
+.pg-form Input { width: 60; }
+.pg-table { margin-bottom: 1; }
+MicronView { height: auto; }
+.mc-line { height: auto; }
+.mc-h1 { color: #7aa2ff; background: #14203a; }
+.mc-h2 { color: #9ab8ff; }
+.mc-divider { color: #555555; overflow: hidden; }
+
+PromptScreen { align: center middle; }
+#prompt { width: 70; height: auto; border: round #7aa2ff; background: #101010; padding: 1 2; }

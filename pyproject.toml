@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "samvada-tui"
+version = "0.1.0"
+description = "Text user interface for the samvada Reticulum/LXMF core (pure API client)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Friedrich Fuhr" }]
+# The TUI talks to the core only over HTTP/WebSocket, so the core is NOT a runtime dependency.
+dependencies = ["textual>=0.80", "aiohttp>=3.9"]
+
+[project.urls]
+Source = "https://github.com/ffuhrnew/samvada-tui"
+Core = "https://github.com/ffuhrnew/samvada"
+
+[project.scripts]
+samvada-tui = "samvada_tui.__main__:main"
+
+[project.optional-dependencies]
+# Tests start a real core API with a fake Reticulum engine, so they need the core package.
+dev = ["pytest>=8", "samvada @ git+https://github.com/ffuhrnew/samvada.git@main"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"samvada_tui" = ["*.tcss"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,530 @@
+"""samvada text UI: conversations, network, plugin pages and settings, in the spirit of the NomadNet client."""
+from __future__ import annotations
+import asyncio
+import re
+import time
+from typing import Any
+
+from rich.text import Text
+from textual import on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import (Button, DataTable, Footer, Input, Label, ListItem, ListView, RichLog, Select,
+                             Static, Switch, TabbedContent, TabPane)
+
+from .client import Api, ApiError
+from .render import FormView, build_page
+
+HASH_RE = re.compile(r"^[0-9a-f]{32}$")
+ASPECTS = [("All", "all"), ("Peers (lxmf.delivery)", "lxmf.delivery"),
+           ("Nodes (nomadnetwork.node)", "nomadnetwork.node"), ("Propagation nodes", "lxmf.propagation")]
+
+
+def short(h: str) -> str:
+    return f"{h[:8]}…{h[-4:]}"
+
+
+def ago(ts: float) -> str:
+    d = max(0, int(time.time() - ts))
+    if d < 60: return f"{d}s"
+    if d < 3600: return f"{d // 60}m"
+    if d < 86400: return f"{d // 3600}h"
+    return f"{d // 86400}d"
+
+
+class PromptScreen(ModalScreen):
+    """Asks for one line of text."""
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, title: str, value: str = "", placeholder: str = "") -> None:
+        super().__init__()
+        self.title_text, self.value, self.placeholder = title, value, placeholder
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="prompt"):
+            yield Label(self.title_text)
+            yield Input(self.value, placeholder=self.placeholder, id="prompt-input")
+            yield Label("Enter = OK, Esc = cancel", classes="hint")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    @on(Input.Submitted)
+    def _ok(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ConvItem(ListItem):
+    def __init__(self, conv: dict) -> None:
+        name = conv.get("name") or short(conv["peer"])
+        unread = conv.get("unread") or 0
+        label = Text(name, style="bold" if unread else "")
+        if unread:
+            label.append(f"  ({unread})", style="bold yellow")
+        super().__init__(Label(label))
+        self.peer = conv["peer"]
+
+
+class ConversationsView(Horizontal):
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.peer: str | None = None
+        self.names: dict[str, str] = {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="convleft"):
+            yield Label("Conversations", classes="panel-title")
+            yield ListView(id="convlist")
+        with Vertical(id="convright"):
+            yield Label("(select a conversation or press Ctrl+N)", id="convtitle", classes="panel-title")
+            yield RichLog(id="msgs", wrap=True, markup=False, highlight=False)
+            yield Input(placeholder="Message – Enter sends", id="compose", disabled=True)
+
+    @property
+    def api(self) -> Api:
+        return self.app.api  # type: ignore[attr-defined]
+
+    async def reload(self) -> None:
+        convs = await self.api.conversations()
+        self.names = {c["peer"]: c.get("name") or "" for c in convs}
+        lv = self.query_one("#convlist", ListView)
+        await lv.clear()
+        peers = [c["peer"] for c in convs]
+        if self.peer and self.peer not in peers:  # new conversation without messages yet stays selectable
+            convs.insert(0, {"peer": self.peer, "name": self.names.get(self.peer), "unread": 0})
+        await lv.extend([ConvItem(c) for c in convs])
+        for i, c in enumerate(convs):
+            if c["peer"] == self.peer:
+                lv.index = i
+        if self.peer:
+            await self.reload_messages(mark_read=False)
+
+    async def reload_messages(self, mark_read: bool = True) -> None:
+        if not self.peer:
+            return
+        msgs = await self.api.messages(self.peer)
+        log = self.query_one("#msgs", RichLog)
+        log.clear()
+        for m in msgs:
+            when = time.strftime("%d.%m %H:%M", time.localtime(m["timestamp"]))
+            if m["direction"] == "out":
+                mark = {"delivered": "✓", "failed": "✗", "rejected": "✗", "cancelled": "✗"}.get(m["state"], "…")
+                line = Text(f"{when} → ", style="cyan")
+                line.append(m["content"])
+                line.append(f"  {mark}", style="green" if mark == "✓" else "red" if mark == "✗" else "dim")
+            else:
+                line = Text(f"{when} ← ", style="yellow")
+                line.append(m["content"])
+            if m.get("title"):
+                log.write(Text(m["title"], style="bold"))
+            log.write(line)
+        title = self.names.get(self.peer) or short(self.peer)
+        self.query_one("#convtitle", Label).update(f"{title}  [{self.peer}]")
+        if mark_read:
+            await self.api.mark_read(self.peer)
+
+    async def select_peer(self, peer: str) -> None:
+        self.peer = peer
+        box = self.query_one("#compose", Input)
+        box.disabled = False
+        await self.reload_messages()
+        await self.reload()
+        box.focus()
+
+    @on(ListView.Selected, "#convlist")
+    async def _selected(self, event: ListView.Selected) -> None:
+        item = event.item
+        if isinstance(item, ConvItem):
+            await self.select_peer(item.peer)
+
+    @on(Input.Submitted, "#compose")
+    async def _send(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        if not text or not self.peer:
+            return
+        try:
+            await self.api.send(self.peer, text)
+        except ApiError as exc:
+            self.app.notify(exc.detail or exc.code, title="Not sent", severity="error", timeout=8)
+            return
+        event.input.value = ""
+        await self.reload()
+
+
+class NetworkView(Vertical):
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.rows: dict[str, dict] = {}
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="netbar"):
+            yield Select(ASPECTS, value="all", allow_blank=False, id="aspect")
+            yield Input(placeholder="Search name or hash", id="q")
+        yield DataTable(id="ann", cursor_type="row", zebra_stripes=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#ann", DataTable).add_columns("Name", "Kind", "Hash", "Hops", "Seen")
+
+    @property
+    def api(self) -> Api:
+        return self.app.api  # type: ignore[attr-defined]
+
+    async def reload(self) -> None:
+        aspect = self.query_one("#aspect", Select).value
+        q = self.query_one("#q", Input).value.strip()
+        rows = await self.api.announces(None if aspect in ("all", Select.BLANK) else str(aspect), q)
+        table = self.query_one("#ann", DataTable)
+        keep = None
+        if table.row_count and table.cursor_row is not None:
+            try:
+                keep = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            except Exception:
+                keep = None
+        table.clear()
+        self.rows = {r["destination_hash"]: r for r in rows}
+        kinds = {"lxmf.delivery": "peer", "nomadnetwork.node": "node", "lxmf.propagation": "propagation"}
+        for r in rows:
+            table.add_row(r.get("display_name") or "—", kinds.get(r["aspect"], r["aspect"]), r["destination_hash"],
+                          "" if r.get("hops") is None else str(r["hops"]), ago(r["last_seen"]),
+                          key=r["destination_hash"])
+        if keep and keep in self.rows:
+            table.move_cursor(row=list(self.rows).index(keep))
+
+    @on(Select.Changed, "#aspect")
+    async def _aspect(self, _e: Select.Changed) -> None:
+        await self.reload()
+
+    @on(Input.Submitted, "#q")
+    async def _search(self, _e: Input.Submitted) -> None:
+        await self.reload()
+
+    @on(DataTable.RowSelected, "#ann")
+    async def _row(self, event: DataTable.RowSelected) -> None:
+        r = self.rows.get(event.row_key.value or "")
+        if not r:
+            return
+        h, aspect = r["destination_hash"], r["aspect"]
+        if aspect == "lxmf.delivery":
+            await self.app.open_conversation(h)  # type: ignore[attr-defined]
+        elif aspect == "nomadnetwork.node":
+            self.app.action_open_link(f"{h}:/page/index.mu")  # type: ignore[attr-defined]
+        elif aspect == "lxmf.propagation":
+            try:
+                await self.api.set_propagation(h)
+                self.app.notify(f"Propagation node set to {short(h)}")
+            except ApiError as exc:
+                self.app.notify(exc.detail or exc.code, severity="error")
+
+    async def save_selected(self) -> None:
+        table = self.query_one("#ann", DataTable)
+        if not table.row_count:
+            return
+        key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+        r = self.rows.get(key or "")
+        if r:
+            await self.api.put_contact(r["destination_hash"], r.get("display_name"), True)
+            self.app.notify(f"Saved to directory: {r.get('display_name') or short(r['destination_hash'])}")
+
+
+class PluginPage(VerticalScroll):
+    def __init__(self, plugin: str, path: str, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.plugin, self.path = plugin, path
+
+    async def load(self, page: dict | None = None) -> None:
+        api: Api = self.app.api  # type: ignore[attr-defined]
+        try:
+            page = page or await api.plugin_page(self.plugin, self.path)
+        except ApiError as exc:
+            page = {"children": [{"type": "text", "text": f"Cannot load page: {exc.detail or exc.code}"}]}
+        await self.remove_children()
+        await self.mount(*build_page(page))
+
+    @on(FormView.Submitted)
+    async def _submit(self, event: FormView.Submitted) -> None:
+        event.stop()
+        api: Api = self.app.api  # type: ignore[attr-defined]
+        try:
+            result = await api.plugin_action(self.plugin, event.action, event.values)
+        except ApiError as exc:
+            self.app.notify(exc.detail or exc.code, title="Plugin", severity="error")
+            return
+        await self.load(result.get("page"))
+
+
+class ConfigView(VerticalScroll):
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self._building = False
+
+    def compose(self) -> ComposeResult:
+        yield Label("Identity", classes="panel-title")
+        yield Static("", id="idinfo")
+        yield Label("Display name")
+        yield Input(id="name")
+        yield Label("Announce interval in minutes (0 = only manually)")
+        yield Input(id="interval", type="integer")
+        with Horizontal(classes="btnrow"):
+            yield Button("Save", id="save", variant="primary")
+            yield Button("Announce now", id="announce")
+        yield Label("Propagation node", classes="panel-title")
+        yield Static("", id="propinfo")
+        yield Button("Sync messages", id="sync")
+        yield Label("Plugins", classes="panel-title")
+        yield Static("Plugins run with the rights of samvada. Enable only ones you trust. Changes apply at once.", classes="hint")
+        yield Vertical(id="pluginlist")
+
+    @property
+    def api(self) -> Api:
+        return self.app.api  # type: ignore[attr-defined]
+
+    async def reload(self) -> None:
+        st, se, pr = await self.api.status(), await self.api.settings(), await self.api.propagation()
+        self.query_one("#idinfo", Static).update(
+            f"LXMF address: {st['address']}\nIdentity:     {st['identity_hash']}\n"
+            f"Announce:     {'ready' if st['announce_ready'] else 'computing proof-of-work, first announce follows'}")
+        for wid, val in (("#name", se["display_name"]), ("#interval", str(se["announce_interval_minutes"]))):
+            w = self.query_one(wid, Input)
+            if not w.has_focus:
+                w.value = val
+        self.query_one("#propinfo", Static).update(f"Preferred node: {pr.get('node') or 'none'}")
+        await self.reload_plugins()
+
+    async def reload_plugins(self) -> None:
+        data = await self.api.plugins()
+        box = self.query_one("#pluginlist", Vertical)
+        self._building = True
+        await box.remove_children()
+        rows = []
+        for p in data["plugins"]:
+            sw = Switch(value=p["enabled"])
+            sw.plugin_name = p["name"]  # type: ignore[attr-defined]
+            desc = f"{p['title']} {p['version']}"
+            if p.get("description"):
+                desc += f"\n{p['description']}"
+            if p.get("permissions"):
+                desc += f"\nasks for: {', '.join(p['permissions'])}"
+            rows.append(Horizontal(sw, Static(desc), classes="pluginrow"))
+        if not rows:
+            rows.append(Static("No plugins found."))
+        await box.mount(*rows)
+        self._building = False
+        for e in data.get("errors", []):
+            self.app.notify(e, title="Plugin error", severity="warning")
+
+    @on(Button.Pressed)
+    async def _button(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        try:
+            if bid == "save":
+                await self.api.patch_settings(display_name=self.query_one("#name", Input).value.strip(),
+                                              announce_interval_minutes=int(self.query_one("#interval", Input).value or 0))
+                self.app.notify("Saved")
+            elif bid == "announce":
+                await self.api.announce(); self.app.notify("Announce sent")
+            elif bid == "sync":
+                await self.api.sync_propagation(); self.app.notify("Sync started")
+        except (ApiError, ValueError) as exc:
+            self.app.notify(getattr(exc, "detail", "") or str(exc), severity="error")
+        await self.reload()
+
+    @on(Switch.Changed)
+    async def _switch(self, event: Switch.Changed) -> None:
+        if self._building:
+            return
+        name = getattr(event.switch, "plugin_name", None)
+        if not name:
+            return
+        try:
+            await self.api.set_plugin(name, event.value)
+        except ApiError as exc:
+            self.app.notify(exc.detail or exc.code, severity="error")
+        await self.app.refresh_plugin_tabs()  # type: ignore[attr-defined]
+
+
+class SamvadaTui(App):
+    CSS_PATH = "samvada.tcss"
+    TITLE = "samvada"
+    BINDINGS = [
+        Binding("f1", "tab('conv')", "Conversations"),
+        Binding("f2", "tab('net')", "Network"),
+        Binding("f3", "tab('cfg')", "Settings"),
+        Binding("ctrl+n", "new_conversation", "New"),
+        Binding("ctrl+e", "rename", "Rename"),
+        Binding("ctrl+x", "delete_conversation", "Delete"),
+        Binding("ctrl+a", "announce", "Announce"),
+        Binding("ctrl+s", "save_node", "Save node"),
+        Binding("ctrl+q", "quit", "Quit"),
+    ]
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8000", token: str | None = None) -> None:
+        super().__init__()
+        self.api = Api(base_url, token)
+        self.plugin_tabs: dict[str, tuple[str, str]] = {}
+        self._net_pending = False
+        self.connected = False
+
+    # -- layout -----------------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        yield Static("samvada", id="topbar")
+        with TabbedContent(initial="conv", id="tabs"):
+            with TabPane("Conversations", id="conv"):
+                yield ConversationsView(id="convview")
+            with TabPane("Network", id="net"):
+                yield NetworkView(id="netview")
+            with TabPane("Settings", id="cfg"):
+                yield ConfigView(id="cfgview")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self.run_worker(self._listen(), exclusive=True, name="events")
+
+    async def on_unmount(self) -> None:
+        await self.api.close()
+
+    # -- live data ------------------------------------------------------------------
+    async def _listen(self) -> None:
+        while True:
+            try:
+                async for name, data in self.api.events():
+                    if not self.connected:
+                        self.connected = True
+                    await self._on_event(name, data)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            self.connected = False
+            self._set_topbar(None)
+            await asyncio.sleep(3)
+
+    async def _on_event(self, name: str, data: dict) -> None:
+        if name == "hello":
+            await self.refresh_all()
+        elif name in ("lxmf.received", "lxmf.state"):
+            conv = self.query_one(ConversationsView)
+            await conv.reload()
+            if name == "lxmf.received" and data.get("peer") != conv.peer:
+                who = conv.names.get(data.get("peer", "")) or short(data.get("peer", "?" * 12))
+                self.notify(f"New message from {who}")
+        elif name == "announce.received" and not self._net_pending:
+            self._net_pending = True
+            self.set_timer(2.0, self._net_refresh)
+
+    async def _net_refresh(self) -> None:
+        self._net_pending = False
+        try:
+            await self.query_one(NetworkView).reload()
+        except Exception:
+            pass
+
+    async def refresh_all(self) -> None:
+        try:
+            st = await self.api.status()
+        except ApiError:
+            self._set_topbar(None)
+            return
+        self._set_topbar(st)
+        await self.query_one(ConversationsView).reload()
+        await self.query_one(NetworkView).reload()
+        await self.query_one(ConfigView).reload()
+        await self.refresh_plugin_tabs()
+
+    def _set_topbar(self, st: dict | None) -> None:
+        bar = self.query_one("#topbar", Static)
+        if st is None:
+            bar.update(Text(" samvada – not connected, retrying …", style="bold red"))
+            return
+        t = Text(" samvada ", style="bold")
+        t.append(f" {st.get('display_name') or '?'} ", style="reverse")
+        t.append(f"  {st['address']}")
+        if not st.get("announce_ready"):
+            t.append("   (announce: computing proof-of-work)", style="yellow")
+        bar.update(t)
+
+    async def refresh_plugin_tabs(self) -> None:
+        try:
+            side = (await self.api.plugins())["sidebar"]
+        except ApiError:
+            return
+        tabs = self.query_one("#tabs", TabbedContent)
+        want: dict[str, tuple[str, str, str]] = {}
+        for s in side:
+            tid = "pl-" + re.sub(r"[^a-zA-Z0-9_-]", "_", f"{s['plugin']}-{s['path'].strip('/') or 'index'}")
+            want[tid] = (s["plugin"], s["path"], s["title"])
+        for tid in list(self.plugin_tabs):
+            if tid not in want:
+                await tabs.remove_pane(tid)
+                del self.plugin_tabs[tid]
+        for tid, (plugin, path, title) in want.items():
+            if tid not in self.plugin_tabs:
+                self.plugin_tabs[tid] = (plugin, path)
+                await tabs.add_pane(TabPane(title, PluginPage(plugin, path), id=tid))
+
+    @on(TabbedContent.TabActivated)
+    async def _tab(self, event: TabbedContent.TabActivated) -> None:
+        pane_id = event.pane.id or ""
+        if pane_id in self.plugin_tabs:
+            page = event.pane.query_one(PluginPage)
+            await page.load()
+
+    # -- actions ----------------------------------------------------------------------
+    def action_tab(self, tab: str) -> None:
+        # A focused widget in the old tab would pull the view back to that tab, so drop focus first.
+        self.set_focus(None)
+        self.query_one("#tabs", TabbedContent).active = tab
+
+    async def open_conversation(self, peer: str) -> None:
+        self.action_tab("conv")
+        await self.query_one(ConversationsView).select_peer(peer)
+
+    def action_new_conversation(self) -> None:
+        async def done(value: str | None) -> None:
+            if not value:
+                return
+            h = value.lower().replace("<", "").replace(">", "")
+            if not HASH_RE.match(h):
+                self.notify("An address has 32 hexadecimal characters.", severity="error")
+                return
+            await self.open_conversation(h)
+        self.push_screen(PromptScreen("Address of the peer (32 hex characters)", placeholder="e.g. 1a2b…"), done)
+
+    def action_rename(self) -> None:
+        conv = self.query_one(ConversationsView)
+        if not conv.peer:
+            return
+
+        async def done(value: str | None) -> None:
+            if value is None:
+                return
+            await self.api.put_contact(conv.peer, value or None, False)
+            await conv.reload()
+        self.push_screen(PromptScreen("Name for this peer", value=conv.names.get(conv.peer, "")), done)
+
+    async def action_delete_conversation(self) -> None:
+        conv = self.query_one(ConversationsView)
+        if conv.peer:
+            await self.api.delete_conversation(conv.peer)
+            conv.peer = None
+            self.query_one("#msgs", RichLog).clear()
+            self.query_one("#compose", Input).disabled = True
+            await conv.reload()
+
+    async def action_announce(self) -> None:
+        try:
+            await self.api.announce()
+            self.notify("Announce sent")
+        except ApiError as exc:
+            self.notify(exc.detail or exc.code, severity="error")
+
+    async def action_save_node(self) -> None:
+        await self.query_one(NetworkView).save_selected()
+
+    def action_open_link(self, target: str) -> None:
+        # The page browser for NomadNet nodes follows in milestone M3.
+        self.notify(f"Link: {target}\n(the page browser follows in M3)", title="Page link")
