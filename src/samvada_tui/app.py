@@ -104,13 +104,22 @@ class EditorScreen(ModalScreen):
         self.dismiss(None)
 
 
+# Message colours as explicit RGB values: named ANSI colours ("yellow", "red") are remapped by many terminal
+# themes, which made incoming messages look like errors. Only real failures use the red tone.
+COLOR_IN = "#8fd18f"      # incoming: soft green
+COLOR_OUT = "#6cc6d9"     # outgoing: soft cyan
+COLOR_OK = "#5fd75f"      # delivered mark
+COLOR_FAIL = "#ff6b6b"    # failed / rejected / cancelled mark
+COLOR_UNREAD = "#e5c07b"  # unread counter in the conversation list
+
+
 class ConvItem(ListItem):
     def __init__(self, conv: dict) -> None:
         name = conv.get("name") or short(conv["peer"])
         unread = conv.get("unread") or 0
         label = Text(name, style="bold" if unread else "")
         if unread:
-            label.append(f"  ({unread})", style="bold yellow")
+            label.append(f"  ({unread})", style=f"bold {COLOR_UNREAD}")
         super().__init__(Label(label))
         self.peer = conv["peer"]
 
@@ -159,11 +168,11 @@ class ConversationsView(Horizontal):
             when = time.strftime("%d.%m %H:%M", time.localtime(m["timestamp"]))
             if m["direction"] == "out":
                 mark = {"delivered": "✓", "failed": "✗", "rejected": "✗", "cancelled": "✗"}.get(m["state"], "…")
-                line = Text(f"{when} → ", style="cyan")
+                line = Text(f"{when} → ", style=COLOR_OUT)
                 line.append(m["content"])
-                line.append(f"  {mark}", style="green" if mark == "✓" else "red" if mark == "✗" else "dim")
+                line.append(f"  {mark}", style=COLOR_OK if mark == "✓" else COLOR_FAIL if mark == "✗" else "dim")
             else:
-                line = Text(f"{when} ← ", style="yellow")
+                line = Text(f"{when} ← ", style=COLOR_IN)
                 line.append(m["content"])
             if m.get("title"):
                 log.write(Text(m["title"], style="bold"))

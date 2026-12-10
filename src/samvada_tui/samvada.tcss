@@ -7,6 +7,8 @@ Tabs { background: #101010; }
 .hint { color: #888888; padding: 0 1; }
 
 #convleft { width: 32; border-right: solid #333333; }
+/* Same left padding as the panel title, so the first character never sits in the edge column. */
+#convlist ListItem Label { padding: 0 1; }
 #convright { width: 1fr; }
 #msgs { height: 1fr; padding: 0 1; }
 #compose { dock: bottom; }
@@ -22,6 +24,8 @@ ConfigView Input { width: 60; }
 .btnrow Button { margin-right: 1; }
 .pluginrow { height: auto; margin-bottom: 1; }
 .pluginrow Switch { margin-right: 2; }
+/* The switch is 3 rows high; centre the text next to it instead of aligning it with the top border. */
+.pluginrow Static { width: 1fr; height: auto; min-height: 3; content-align: left middle; }
 
 PluginPage { padding: 1 2; }
 .pg-heading { margin-top: 1; color: #7aa2ff; }
