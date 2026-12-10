@@ -1,4 +1,4 @@
-"""samvada text UI: conversations, network, plugin pages and settings, in the spirit of the NomadNet client."""
+"""samvada text UI: conversations, network, page browser, plugin pages and settings, in the spirit of the NomadNet client."""
 from __future__ import annotations
 import asyncio
 import re
@@ -11,11 +11,12 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (Button, DataTable, Footer, Input, Label, ListItem, ListView, RichLog, Select,
-                             Static, Switch, TabbedContent, TabPane)
+from textual.widgets import (Button, Checkbox, DataTable, Footer, Input, Label, ListItem, ListView, RichLog, Select,
+                             Static, Switch, TabbedContent, TabPane, TextArea)
 
+from . import micron
 from .client import Api, ApiError
-from .render import FormView, build_page
+from .render import FormView, MicronView, build_page
 
 HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 ASPECTS = [("All", "all"), ("Peers (lxmf.delivery)", "lxmf.delivery"),
@@ -55,6 +56,34 @@ class PromptScreen(ModalScreen):
     def _ok(self, event: Input.Submitted) -> None:
         self.dismiss(event.value.strip())
 
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class EditorScreen(ModalScreen):
+    """Full-screen Micron editor for one page of the own node; returns the new text, or None when cancelled."""
+    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
+
+    def __init__(self, name: str, content: str) -> None:
+        super().__init__()
+        self.page_name, self.content = name, content
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="editor"):
+            yield Label(f"Edit {self.page_name}  –  Ctrl+S save, Esc cancel", classes="panel-title")
+            yield TextArea(self.content, id="editarea")
+            with Horizontal(classes="btnrow"):
+                yield Button("Save", id="edsave", variant="primary")
+                yield Button("Cancel", id="edcancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#editarea", TextArea).focus()
+
+    @on(Button.Pressed, "#edsave")
+    def action_save(self) -> None:
+        self.dismiss(self.query_one("#editarea", TextArea).text)
+
+    @on(Button.Pressed, "#edcancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -212,7 +241,7 @@ class NetworkView(Vertical):
         if aspect == "lxmf.delivery":
             await self.app.open_conversation(h)  # type: ignore[attr-defined]
         elif aspect == "nomadnetwork.node":
-            self.app.action_open_link(f"{h}:/page/index.mu")  # type: ignore[attr-defined]
+            await self.app.action_open_link(f"{h}:/page/index.mu")  # type: ignore[attr-defined]
         elif aspect == "lxmf.propagation":
             try:
                 await self.api.set_propagation(h)
@@ -229,6 +258,104 @@ class NetworkView(Vertical):
         if r:
             await self.api.put_contact(r["destination_hash"], r.get("display_name"), True)
             self.app.notify(f"Saved to directory: {r.get('display_name') or short(r['destination_hash'])}")
+
+
+class BrowserView(Vertical):
+    """NomadNet page browser: the core fetches pages over Reticulum, this view shows and navigates them.
+
+    Input fields of a page are shown as a small form under the page; links send them along as the link asks
+    (micron.link_request). History is kept here, so Back works like in a web browser.
+    """
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.node: str | None = None
+        self.path = "/page/index.mu"
+        self.history: list[tuple[str, str]] = []
+        self.inputs: list[micron.Input] = []
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="browserbar"):
+            yield Button("←", id="bback")
+            yield Button("↻", id="breload")
+            yield Input(placeholder="node hash:/page/index.mu – Enter opens", id="addr")
+        yield Static("Open a node from the Network list (Nodes) or enter an address above.", id="bstatus", classes="hint")
+        yield VerticalScroll(id="bpage")
+        yield Vertical(id="bfields")
+
+    @property
+    def api(self) -> Api:
+        return self.app.api  # type: ignore[attr-defined]
+
+    def values(self) -> dict[str, str]:
+        """Current values of the page's input fields (checked checkboxes/radios give their value)."""
+        out: dict[str, str] = {}
+        for i, inp in enumerate(self.inputs):
+            w = self.query_one(f"#bf{i}")
+            if isinstance(w, Checkbox):
+                if w.value:
+                    out[inp.name] = inp.value
+                else:
+                    out.setdefault(inp.name, "")
+            else:
+                out[inp.name] = w.value
+        return out
+
+    async def open(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None,
+                   remember: bool = True) -> None:
+        if remember and self.node and (self.node, self.path) != (node, path):
+            self.history.append((self.node, self.path))
+        self.node, self.path = node, path
+        self.query_one("#addr", Input).value = f"{node}:{path}"
+        status = self.query_one("#bstatus", Static)
+        status.update("Opening a link to the node … (can take up to a minute)")
+        try:
+            page = await self.api.browse(node, path, fields, variables)
+        except ApiError as exc:
+            status.update(
+                "This node has not been announced to us yet. A path request was sent – press ↻ in a moment."
+                if exc.code == "unknown_destination" else
+                f"The node is not reachable right now ({exc.code})." if exc.code in ("no_path", "no_link") else
+                f"Could not load the page: {exc.detail or exc.code}")
+            return
+        status.update(f"{node}:{path}")
+        await self.show(page.get("content", ""))
+
+    async def show(self, content: str) -> None:
+        box, form = self.query_one("#bpage", VerticalScroll), self.query_one("#bfields", Vertical)
+        await box.remove_children()
+        await form.remove_children()
+        await box.mount(MicronView(content))
+        # one form entry per input field of the page (radio groups: one checkbox per option)
+        self.inputs = [s.input for line in micron.parse(content) for s in line.segs if s.input]
+        widgets: list = []
+        for i, inp in enumerate(self.inputs):
+            if inp.kind in ("checkbox", "radio"):
+                widgets.append(Checkbox(f"{inp.name}: {inp.label or inp.value}", value=inp.checked, id=f"bf{i}"))
+            else:
+                widgets.append(Input(value=inp.value, placeholder=inp.name, password=inp.kind == "password", id=f"bf{i}"))
+        if widgets:
+            await form.mount(Label("Fields on this page (sent by links that ask for them)", classes="panel-title"), *widgets)
+        box.scroll_home(animate=False)
+
+    @on(Input.Submitted, "#addr")
+    async def _addr(self, event: Input.Submitted) -> None:
+        kind, a, b = micron.resolve_link(event.value, self.node)
+        if kind == "page":
+            await self.open(a, b)
+        else:
+            self.app.notify("Address must look like <32 hex>:/page/index.mu", severity="error")
+
+    @on(Button.Pressed, "#bback")
+    async def back(self) -> None:
+        if self.history:
+            node, path = self.history.pop()
+            await self.open(node, path, remember=False)
+
+    @on(Button.Pressed, "#breload")
+    async def reload_page(self) -> None:
+        if self.node:
+            await self.open(self.node, self.path, remember=False)
 
 
 class PluginPage(VerticalScroll):
@@ -272,6 +399,21 @@ class ConfigView(VerticalScroll):
         with Horizontal(classes="btnrow"):
             yield Button("Save", id="save", variant="primary")
             yield Button("Announce now", id="announce")
+        yield Label("Your node (second name)", classes="panel-title")
+        yield Static("A NomadNet node that serves the pages below to anyone who opens a link to it.", classes="hint")
+        with Horizontal(classes="pluginrow"):
+            yield Switch(id="nodeswitch")
+            yield Static("", id="nodeinfo")
+        yield Label("Node name")
+        yield Input(id="nodename")
+        yield Button("Save node name", id="savenode")
+        yield Label("Pages")
+        yield DataTable(id="pagetable", cursor_type="row")
+        with Horizontal(classes="btnrow"):
+            yield Button("Edit", id="editpage")
+            yield Button("Delete", id="delpage")
+            yield Input(placeholder="new page, e.g. about.mu", id="newpage")
+            yield Button("New page", id="newpagebtn")
         yield Label("Propagation node", classes="panel-title")
         yield Static("", id="propinfo")
         yield Button("Sync messages", id="sync")
@@ -293,7 +435,44 @@ class ConfigView(VerticalScroll):
             if not w.has_focus:
                 w.value = val
         self.query_one("#propinfo", Static).update(f"Preferred node: {pr.get('node') or 'none'}")
+        await self.reload_node()
         await self.reload_plugins()
+
+    async def reload_node(self) -> None:
+        node, pages = await self.api.node(), await self.api.node_pages()
+        self._building = True                              # setting the switch must not switch the node again
+        self.query_one("#nodeswitch", Switch).value = bool(node["enabled"])
+        self._building = False
+        self.query_one("#nodeinfo", Static).update(
+            f"Host a node – {'on, address ' + node['address'] if node['enabled'] and node.get('address') else 'off'}")
+        name = self.query_one("#nodename", Input)
+        if not name.has_focus:
+            name.value = node["name"]
+        table = self.query_one("#pagetable", DataTable)
+        table.clear(columns=not table.columns)
+        if not table.columns:
+            table.add_columns("Page", "Size")
+        for p in pages:
+            table.add_row(p["name"], f"{p['size']} B", key=p["name"])
+        table.styles.height = min(len(pages), 8) + 2
+
+    def selected_page(self) -> str | None:
+        table = self.query_one("#pagetable", DataTable)
+        if not table.row_count:
+            return None
+        return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+
+    def edit_page(self, name: str, content: str) -> None:
+        async def done(text: str | None) -> None:
+            if text is None:
+                return
+            try:
+                await self.api.put_node_page(name, text)
+                self.app.notify(f"Saved {name}")
+            except ApiError as exc:
+                self.app.notify(exc.detail or exc.code, severity="error")
+            await self.reload_node()
+        self.app.push_screen(EditorScreen(name, content), done)
 
     async def reload_plugins(self) -> None:
         data = await self.api.plugins()
@@ -329,6 +508,22 @@ class ConfigView(VerticalScroll):
                 await self.api.announce(); self.app.notify("Announce sent")
             elif bid == "sync":
                 await self.api.sync_propagation(); self.app.notify("Sync started")
+            elif bid == "savenode":
+                await self.api.patch_node(name=self.query_one("#nodename", Input).value.strip())
+                self.app.notify("Node name saved")
+                await self.app.refresh_topbar()  # type: ignore[attr-defined]
+            elif bid == "editpage" and (page := self.selected_page()):
+                self.edit_page(page, (await self.api.node_page(page))["content"])
+                return
+            elif bid == "delpage" and (page := self.selected_page()):
+                await self.api.delete_node_page(page); self.app.notify(f"Deleted {page}")
+            elif bid == "newpagebtn":
+                name = self.query_one("#newpage", Input).value.strip()
+                if name:
+                    name = name if name.endswith(".mu") else name + ".mu"
+                    self.query_one("#newpage", Input).value = ""
+                    self.edit_page(name, ">" + name[:-3] + "\n\n")
+                return
         except (ApiError, ValueError) as exc:
             self.app.notify(getattr(exc, "detail", "") or str(exc), severity="error")
         await self.reload()
@@ -336,6 +531,14 @@ class ConfigView(VerticalScroll):
     @on(Switch.Changed)
     async def _switch(self, event: Switch.Changed) -> None:
         if self._building:
+            return
+        if event.switch.id == "nodeswitch":
+            try:
+                await self.api.patch_node(enabled=event.value)
+            except ApiError as exc:
+                self.app.notify(exc.detail or exc.code, severity="error")
+            await self.reload_node()
+            await self.app.refresh_topbar()  # type: ignore[attr-defined]
             return
         name = getattr(event.switch, "plugin_name", None)
         if not name:
@@ -354,6 +557,7 @@ class SamvadaTui(App):
         Binding("f1", "tab('conv')", "Conversations"),
         Binding("f2", "tab('net')", "Network"),
         Binding("f3", "tab('cfg')", "Settings"),
+        Binding("f4", "tab('web')", "Pages"),
         Binding("ctrl+n", "new_conversation", "New"),
         Binding("ctrl+e", "rename", "Rename"),
         Binding("ctrl+x", "delete_conversation", "Delete"),
@@ -368,6 +572,7 @@ class SamvadaTui(App):
         self.plugin_tabs: dict[str, tuple[str, str]] = {}
         self._net_pending = False
         self.connected = False
+        self.links: list[micron.Link] = []     # links of rendered Micron pages; a click calls follow_link(index)
 
     # -- layout -----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -377,6 +582,8 @@ class SamvadaTui(App):
                 yield ConversationsView(id="convview")
             with TabPane("Network", id="net"):
                 yield NetworkView(id="netview")
+            with TabPane("Pages", id="web"):
+                yield BrowserView(id="webview")
             with TabPane("Settings", id="cfg"):
                 yield ConfigView(id="cfgview")
         yield Footer()
@@ -442,10 +649,19 @@ class SamvadaTui(App):
             return
         t = Text(" samvada ", style="bold")
         t.append(f" {st.get('display_name') or '?'} ", style="reverse")
+        node = st.get("node") or {}
+        if node.get("enabled"):
+            t.append(f"  node: {node.get('name')}", style="bold")
         t.append(f"  {st['address']}")
         if not st.get("announce_ready"):
             t.append("   (announce: computing proof-of-work)", style="yellow")
         bar.update(t)
+
+    async def refresh_topbar(self) -> None:
+        try:
+            self._set_topbar(await self.api.status())
+        except ApiError:
+            self._set_topbar(None)
 
     async def refresh_plugin_tabs(self) -> None:
         try:
@@ -525,6 +741,35 @@ class SamvadaTui(App):
     async def action_save_node(self) -> None:
         await self.query_one(NetworkView).save_selected()
 
-    def action_open_link(self, target: str) -> None:
-        # The page browser for NomadNet nodes follows in milestone M3.
-        self.notify(f"Link: {target}\n(the page browser follows in M3)", title="Page link")
+    # -- links ---------------------------------------------------------------------------
+    def register_link(self, link: micron.Link) -> int:
+        """Called while Micron is rendered: remembers the link and returns the id its click action carries."""
+        if len(self.links) > 5000:     # keep memory bounded; old pages are long gone by then
+            self.links.clear()
+        self.links.append(link)
+        return len(self.links) - 1
+
+    async def action_follow_link(self, index: int) -> None:
+        if not 0 <= index < len(self.links):
+            return
+        browser = self.query_one(BrowserView)
+        link = self.links[index]
+        kind, a, b = micron.resolve_link(link.target, browser.node)
+        if kind == "page":
+            fields, variables = micron.link_request(link, browser.values())
+            self.action_tab("web")
+            await browser.open(a, b, fields, variables)
+        elif kind == "lxmf":
+            await self.open_conversation(a)
+        else:
+            self.notify(f"Not supported yet: {link.target}", severity="warning")
+
+    async def action_open_link(self, target: str) -> None:
+        kind, a, b = micron.resolve_link(target, None)
+        if kind == "page":
+            self.action_tab("web")
+            await self.query_one(BrowserView).open(a, b)
+        elif kind == "lxmf":
+            await self.open_conversation(a)
+        else:
+            self.notify(f"Not supported yet: {target}", severity="warning")

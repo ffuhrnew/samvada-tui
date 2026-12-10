@@ -204,3 +204,44 @@ def plain(source: str) -> str:
     for ln in parse(source):
         out.append("".join(s.text if not s.input else f"[{s.input.name}]" for s in ln.segs))
     return "\n".join(out)
+
+
+# -- links -----------------------------------------------------------------------------------------
+# What: turns a Micron link target into something a front end can act on (same rules as samvada-web's micron.js).
+# Why: NomadNet pages link to other pages ("hash:/page/x.mu"), to the same node (":/page/x.mu"),
+#      to a bare node hash (its index page) or to an LXMF conversation ("lxmf@hash").
+# How: returns ("page", node, path) | ("lxmf", peer, "") | ("unsupported", target, "").
+def _is_hash(h: str) -> bool:
+    return len(h) == 32 and all(c in "0123456789abcdef" for c in h)
+
+
+def resolve_link(target: str, current_node: str | None) -> tuple[str, str, str]:
+    t = (target or "").strip()
+    low = t.lower()
+    if low.startswith("lxmf@"):
+        return ("lxmf", low[5:], "") if _is_hash(low[5:]) else ("unsupported", t, "")
+    if _is_hash(low):
+        return "page", low, "/page/index.mu"
+    i = t.find(":")
+    if i < 0:
+        return "unsupported", t, ""
+    node = current_node if i == 0 else low[:i]
+    path = t[i + 1:] or "/page/index.mu"
+    if not node or not _is_hash(node) or not path.startswith("/page/"):
+        return "unsupported", t, ""
+    return "page", node, path
+
+
+def link_request(link: Link, values: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """(fields, vars) a link sends along: listed field names ("*" = all fields) and fixed "key=value" variables."""
+    fields: dict[str, str] = {}
+    variables: dict[str, str] = {}
+    for f in link.fields:
+        if "=" in f and not f.startswith("="):
+            k, v = f.split("=", 1)
+            variables[k] = v
+        elif f == "*":
+            fields.update(values)
+        elif f in values:
+            fields[f] = values[f]
+    return fields, variables

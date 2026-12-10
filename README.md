@@ -14,10 +14,11 @@ so it can run on another machine than the core and be replaced by any other fron
 
 `--url` also reads `SAMVADA_URL`.
 
-Conversations (F1), network/announce list (F2), settings with the plugin switches (F3); every enabled plugin
-page gets its own tab. Ctrl+N new conversation, Ctrl+E rename, Ctrl+X delete, Ctrl+A announce, Ctrl+S save node
-to the directory, Ctrl+Q quit. Micron pages are rendered (links, colours, headings); the NomadNet page browser
-itself follows with the core's page-browser API.
+Conversations (F1), network/announce list (F2), settings (F3) with your own node (second name, page editor) and
+the plugin switches, NomadNet page browser (F4: click links, fill in the fields under the page, ← back, ↻ reload);
+every enabled plugin page gets its own tab. Ctrl+N new conversation, Ctrl+E rename, Ctrl+X delete, Ctrl+A announce,
+Ctrl+S save node to the directory (in the page editor: save), Ctrl+Q quit. On a network row, Enter opens a chat,
+a node's page or sets the propagation node.
 
 ## Develop
 

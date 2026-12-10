@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 from typing import Any, AsyncIterator
+from urllib.parse import quote
 
 import aiohttp
 
@@ -27,10 +28,11 @@ class Api:
             self._session = aiohttp.ClientSession(headers=self._headers, timeout=aiohttp.ClientTimeout(total=30))
         return self._session
 
-    async def request(self, method: str, url_path: str, json: Any = None, **query: Any) -> Any:
+    async def request(self, method: str, url_path: str, json: Any = None, timeout: float | None = None, **query: Any) -> Any:
         params = {k: v for k, v in query.items() if v is not None}
+        extra = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
         try:
-            async with self.session().request(method, self.base + url_path, json=json, params=params) as r:
+            async with self.session().request(method, self.base + url_path, json=json, params=params, **extra) as r:
                 try:
                     data = await r.json()
                 except (aiohttp.ContentTypeError, ValueError):
@@ -66,6 +68,22 @@ class Api:
     async def plugin_page(self, name: str, path: str = "/"): return await self.request("GET", f"/api/v1/plugins/{name}/page", path=path)
     async def plugin_action(self, name: str, action: str, values: dict):
         return await self.request("POST", f"/api/v1/plugins/{name}/actions/{action}", values)
+
+    # -- hosted node (second name) and its pages ---------------------------------
+    async def node(self): return await self.request("GET", "/api/v1/node")
+    async def patch_node(self, **kw): return await self.request("PATCH", "/api/v1/node", kw)
+    async def node_pages(self): return await self.request("GET", "/api/v1/node/pages")
+    async def node_page(self, name: str): return await self.request("GET", f"/api/v1/node/pages/{quote(name)}")
+    async def put_node_page(self, name: str, content: str):
+        return await self.request("PUT", f"/api/v1/node/pages/{quote(name)}", {"content": content})
+    async def delete_node_page(self, name: str): return await self.request("DELETE", f"/api/v1/node/pages/{quote(name)}")
+
+    # -- page browser: blocks while Reticulum opens a link (up to about a minute) --------------
+    async def browse(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None):
+        if fields or variables:
+            return await self.request("POST", f"/api/v1/pages/{node}",
+                                      {"path": path, "fields": fields or {}, "vars": variables or {}}, timeout=90)
+        return await self.request("GET", f"/api/v1/pages/{node}", path=path, timeout=90)
 
     async def events(self) -> AsyncIterator[tuple[str, dict]]:
         """Yields (event, data) until the connection ends."""

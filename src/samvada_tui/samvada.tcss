@@ -37,3 +37,15 @@ MicronView { height: auto; }
 
 PromptScreen { align: center middle; }
 #prompt { width: 70; height: auto; border: round #7aa2ff; background: #101010; padding: 1 2; }
+
+#browserbar { height: 3; }
+#browserbar Button { min-width: 5; width: 5; }
+#browserbar Input { width: 1fr; }
+#bpage { height: 1fr; padding: 0 1; }
+#bfields { height: auto; max-height: 12; }
+#bfields Input { width: 60; }
+#pagetable { height: auto; max-height: 10; }
+#newpage { width: 30; }
+EditorScreen { align: center middle; }
+#editor { width: 95%; height: 90%; border: round #7aa2ff; background: #101010; }
+#editarea { height: 1fr; }
