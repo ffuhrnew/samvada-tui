@@ -119,7 +119,8 @@ def test_micron_links():
     assert resolve_link(":/page/y.mu", a) == ("page", a, "/page/y.mu")
     assert resolve_link(b.upper(), a) == ("page", b, "/page/index.mu")
     assert resolve_link(f"lxmf@{b}", a) == ("lxmf", b, "")
-    assert resolve_link(f"{b}:/file/a.zip", a)[0] == "unsupported"
+    assert resolve_link(f"{b}:/file/a.zip", a) == ("file", b, "/file/a.zip")    # download since core API 1.0.0
+    assert resolve_link(f"{b}:/other/x", a)[0] == "unsupported"
     values = {"name": "Erika", "agree": "1"}
     assert link_request(Link("x", "t", ["name", "x=1"]), values) == ({"name": "Erika"}, {"x": "1"})
     assert link_request(Link("x", "t", ["*"]), values) == (values, {})
@@ -135,7 +136,7 @@ def test_page_browser_follows_links_with_fields(tmp_path):
         e.remote_pages[(NODE, "/page/hi.mu")] = b">Hi page\nYou were greeted."
         calls = []
         orig = e.fetch_page
-        e.fetch_page = lambda n, p, f=None, v=None: (calls.append((p, f, v)), orig(n, p, f, v))[1]
+        e.fetch_page = lambda n, p, f=None, v=None, *rest: (calls.append((p, f, v)), orig(n, p, f, v, *rest))[1]
         await app.action_open_link(f"{NODE}:/page/index.mu")
         await pilot.pause(0.5)
         browser = app.query_one(BrowserView)
@@ -176,4 +177,67 @@ def test_own_node_settings(tmp_path):
         await pilot.pause(0.5)
         assert core.pages.read("about.mu").decode() == ">About\nThis is me."
         assert cfg.query_one("#pagetable").row_count >= 1
+    with_tui(tmp_path, t)
+
+
+def test_new_ui_nodes_render():
+    """Core API 1.0.0 nodes (keyvalue, bullets, progress, divider, button, select/multiline/password fields)."""
+    from samvada_tui.render import ActionButton, FormView, build_page, progress_text
+    assert progress_text(0.5, "Sync", width=10).plain == "Sync [█████░░░░░] 50 %"
+    assert progress_text(None, "Wait", width=4).plain == "Wait [░░░░] …"
+    page = {"title": "t", "refresh_seconds": 5, "children": [
+        {"type": "keyvalue", "items": [{"key": "Hops", "value": 2}]}, {"type": "bullets", "items": ["a", "b"]},
+        {"type": "progress", "value": 0.2, "label": "x"}, {"type": "divider"},
+        {"type": "button", "label": "Go", "action": "act", "values": {"k": 1}},
+        {"type": "form", "action": "f", "submit": "Send", "fields": [
+            {"type": "field", "name": "s", "label": "S", "kind": "select", "default": "b", "help": "h",
+             "options": [{"value": "a", "label": "A"}, {"value": "b", "label": "B"}]}]},
+        {"type": "future-node"}]}
+    widgets = build_page(page)
+    assert len(widgets) == 7
+    assert isinstance(widgets[4], ActionButton) and isinstance(widgets[5], FormView)
+
+
+def test_file_download_is_saved_safely(tmp_path, monkeypatch):
+    from samvada_tui.app import save_download
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    first = save_download("../../evil name.txt", b"1")          # path parts of a remote name must not escape
+    second = save_download("../../evil name.txt", b"2")         # an existing file is not overwritten
+    assert first.parent == second.parent == tmp_path and first != second
+    assert first.read_bytes() == b"1" and second.read_bytes() == b"2"
+
+
+def test_browser_identify_and_file_download(tmp_path, monkeypatch):
+    """Identify checkbox reaches the core; a /file/ link downloads through GET /api/v1/files/{node}."""
+    from samvada.nomadnet import Fetched
+    from textual.widgets import Checkbox
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    async def t(app, pilot, core):
+        e = core.engine
+        e.remote_pages[(NODE, "/page/index.mu")] = b">Files\n`[Get`:/file/doc.txt]"
+        e.remote_pages[(NODE, "/file/doc.txt")] = Fetched(b"file bytes", "doc.txt")
+        browser = app.query_one(BrowserView)
+        browser.query_one("#bidentify", Checkbox).value = True
+        await app.action_open_link(f"{NODE}:/page/index.mu")
+        await pilot.pause(0.5)
+        assert e.identified is True
+        link = next(i for i, l in enumerate(app.links) if l.target == ":/file/doc.txt")
+        await app.action_follow_link(link)
+        await pilot.pause(0.5)
+        assert (tmp_path / "doc.txt").read_bytes() == b"file bytes"
+    with_tui(tmp_path, t)
+
+
+def test_own_node_files(tmp_path):
+    async def t(app, pilot, core):
+        app.action_tab("cfg")
+        await pilot.pause(0.3)
+        api = app.api
+        await api.put_node_file("hello.txt", b"hi")
+        assert [f["name"] for f in await api.node_files()] == ["hello.txt"]
+        await api.delete_node_file("hello.txt")
+        assert await api.node_files() == []
     with_tui(tmp_path, t)

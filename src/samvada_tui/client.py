@@ -1,6 +1,7 @@
 """Small async client for the samvada API (HTTP + WebSocket)."""
 from __future__ import annotations
 import asyncio
+import base64
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 
@@ -79,11 +80,38 @@ class Api:
     async def delete_node_page(self, name: str): return await self.request("DELETE", f"/api/v1/node/pages/{quote(name)}")
 
     # -- page browser: blocks while Reticulum opens a link (up to about a minute) --------------
-    async def browse(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None):
+    async def browse(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None,
+                     identify: bool = False):
+        """`identify` makes the core tell the node who we are (Reticulum link.identify) before the request."""
         if fields or variables:
             return await self.request("POST", f"/api/v1/pages/{node}",
-                                      {"path": path, "fields": fields or {}, "vars": variables or {}}, timeout=90)
-        return await self.request("GET", f"/api/v1/pages/{node}", path=path, timeout=90)
+                                      {"path": path, "fields": fields or {}, "vars": variables or {},
+                                       "identify": identify}, timeout=90)
+        return await self.request("GET", f"/api/v1/pages/{node}", path=path, identify=1 if identify else None, timeout=90)
+
+    async def download(self, node: str, path: str, identify: bool = False) -> tuple[str, bytes]:
+        """File of a remote node (up to 10 MB, held in memory by the core). Returns (suggested name, bytes)."""
+        params = {"path": path, **({"identify": 1} if identify else {})}
+        try:
+            async with self.session().get(self.base + f"/api/v1/files/{node}", params=params,
+                                          timeout=aiohttp.ClientTimeout(total=300)) as r:
+                if r.status >= 400:
+                    try:
+                        data = await r.json()
+                    except (aiohttp.ContentTypeError, ValueError):
+                        data = {}
+                    raise ApiError(r.status, str(data.get("error", r.reason)), str(data.get("detail", "")))
+                name = r.content_disposition.filename if r.content_disposition and r.content_disposition.filename else ""
+                return name or path.rsplit("/", 1)[-1] or "download", await r.read()
+        except aiohttp.ClientError as exc:
+            raise ApiError(0, "unreachable", str(exc)) from exc
+
+    # -- files the own node offers for download (request path /file/<name>, up to 500 kB each) -----
+    async def node_files(self): return await self.request("GET", "/api/v1/node/files")
+    async def put_node_file(self, name: str, data: bytes):
+        return await self.request("PUT", f"/api/v1/node/files/{quote(name)}",
+                                  {"content_base64": base64.b64encode(data).decode("ascii")})
+    async def delete_node_file(self, name: str): return await self.request("DELETE", f"/api/v1/node/files/{quote(name)}")
 
     async def events(self) -> AsyncIterator[tuple[str, dict]]:
         """Yields (event, data) until the connection ends."""

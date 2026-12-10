@@ -7,7 +7,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
-from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static, TextArea
 
 from . import micron
 
@@ -56,6 +56,22 @@ class MicronView(Vertical):
             yield widget
 
 
+def progress_text(value: float | None, label: str, width: int = 30) -> Text:
+    """A text progress bar: `label [██████░░░░] 60 %`; `value` None means unknown progress (no percentage)."""
+    if value is None:
+        return Text(f"{label} [{'░' * width}] …".strip())
+    done = round(min(1.0, max(0.0, float(value))) * width)
+    return Text(f"{label} [{'█' * done}{'░' * (width - done)}] {round(min(1.0, max(0.0, float(value))) * 100)} %".strip())
+
+
+class ActionButton(Button):
+    """A `button` node of a plugin page: runs the plugin action with fixed values, like a form without fields."""
+
+    def __init__(self, node: dict, **kw: Any) -> None:
+        super().__init__(str(node.get("label") or node.get("action", "")), **kw)
+        self.node = node
+
+
 class FormView(Vertical):
     class Submitted(Message):
         def __init__(self, action: str, values: dict[str, Any]) -> None:
@@ -69,11 +85,28 @@ class FormView(Vertical):
     def compose(self) -> ComposeResult:
         for i, f in enumerate(self.node.get("fields", [])):
             kind = f.get("kind", "text")
+            default = f.get("default")
             if kind == "checkbox":
-                yield Checkbox(f.get("label") or f["name"], id=f"f{i}", classes="pf")
+                yield Checkbox(f.get("label") or f["name"], value=bool(default), id=f"f{i}", classes="pf")
+                if f.get("help"):
+                    yield Static(Text(f["help"], style="dim"))
+                continue
+            yield Label(f.get("label") or f["name"])
+            if kind == "select":
+                # options arrive as [{"value", "label"}]; plain strings are accepted too
+                opts = [((o.get("label", o.get("value")), o.get("value")) if isinstance(o, dict) else (str(o), o))
+                        for o in f.get("options", [])]
+                opts = [(str(label), value) for label, value in opts]
+                values = [v for _, v in opts]
+                yield Select(opts, allow_blank=not opts, value=default if default in values else (values[0] if values else Select.BLANK),
+                             id=f"f{i}", classes="pf")
+            elif kind == "multiline":
+                yield TextArea("" if default is None else str(default), id=f"f{i}", classes="pf pf-multi")
             else:
-                yield Label(f.get("label") or f["name"])
-                yield Input(id=f"f{i}", classes="pf", type="number" if kind == "number" else "text")
+                yield Input("" if default is None else str(default), id=f"f{i}", classes="pf",
+                            type="number" if kind == "number" else "text", password=kind == "password")
+            if f.get("help"):
+                yield Static(Text(f["help"], style="dim"))
         yield Button(self.node.get("submit", "Send"), variant="primary", id="submit")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -83,6 +116,10 @@ class FormView(Vertical):
             w = self.query_one(f"#f{i}")
             if isinstance(w, Checkbox):
                 values[f["name"]] = w.value
+            elif isinstance(w, Select):
+                values[f["name"]] = "" if w.value is Select.BLANK else w.value
+            elif isinstance(w, TextArea):
+                values[f["name"]] = w.text
             else:
                 v = w.value
                 if f.get("kind") == "number" and v.strip():
@@ -112,6 +149,23 @@ def build_page(page: dict) -> list:
                 table.add_row(*[str(c) for c in row])
             table.styles.height = min(len(node.get("rows", [])) + 2, 20)
             out.append(table)
+        elif t == "keyvalue":
+            rows = node.get("items", [])
+            width = max((len(str(it.get("key", ""))) for it in rows), default=0)
+            body = Text()
+            for it in rows:
+                body.append(str(it.get("key", "")).ljust(width) + "  ", style="dim")
+                body.append(str(it.get("value", "")) + "\n")
+            body.rstrip()
+            out.append(Static(body, classes="pg-text"))
+        elif t == "bullets":
+            out.append(Static(Text("\n".join("• " + str(x) for x in node.get("items", []))), classes="pg-text"))
+        elif t == "progress":
+            out.append(Static(progress_text(node.get("value"), str(node.get("label", ""))), classes="pg-text"))
+        elif t == "divider":
+            out.append(Static("─" * 200, classes="mc-divider"))
+        elif t == "button":
+            out.append(ActionButton(node, classes="pg-button"))
         elif t == "form":
             out.append(FormView(node, classes="pg-form"))
         else:

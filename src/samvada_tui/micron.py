@@ -227,7 +227,11 @@ def resolve_link(target: str, current_node: str | None) -> tuple[str, str, str]:
         return "unsupported", t, ""
     node = current_node if i == 0 else low[:i]
     path = t[i + 1:] or "/page/index.mu"
-    if not node or not _is_hash(node) or not path.startswith("/page/"):
+    if not node or not _is_hash(node):
+        return "unsupported", t, ""
+    if path.startswith("/file/"):       # a download (GET /api/v1/files/{node}), not a page
+        return "file", node, path
+    if not path.startswith("/page/"):
         return "unsupported", t, ""
     return "page", node, path
 

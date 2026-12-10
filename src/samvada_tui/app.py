@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -16,7 +17,7 @@ from textual.widgets import (Button, Checkbox, DataTable, Footer, Input, Label, 
 
 from . import micron
 from .client import Api, ApiError
-from .render import FormView, MicronView, build_page
+from .render import ActionButton, FormView, MicronView, build_page
 
 HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 ASPECTS = [("All", "all"), ("Peers (lxmf.delivery)", "lxmf.delivery"),
@@ -33,6 +34,21 @@ def ago(ts: float) -> str:
     if d < 3600: return f"{d // 60}m"
     if d < 86400: return f"{d // 3600}h"
     return f"{d // 86400}d"
+
+
+def save_download(name: str, data: bytes) -> Path:
+    """Write a downloaded file to ~/Downloads (else the current folder). The name comes from the remote node, so it is
+    reduced to safe characters and an existing file is never overwritten (name-1.ext, name-2.ext, ...)."""
+    safe = "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in name).strip(". ")[:100] or "download"
+    folder = Path.home() / "Downloads"
+    if not folder.is_dir():
+        folder = Path.cwd()
+    target, n = folder / safe, 0
+    while target.exists():
+        n += 1
+        target = folder / f"{Path(safe).stem}-{n}{Path(safe).suffix}"
+    target.write_bytes(data)
+    return target
 
 
 class PromptScreen(ModalScreen):
@@ -278,6 +294,7 @@ class BrowserView(Vertical):
         with Horizontal(id="browserbar"):
             yield Button("←", id="bback")
             yield Button("↻", id="breload")
+            yield Checkbox("Identify", id="bidentify")      # tell the node who we are (Reticulum link.identify)
             yield Input(placeholder="node hash:/page/index.mu – Enter opens", id="addr")
         yield Static("Open a node from the Network list (Nodes) or enter an address above.", id="bstatus", classes="hint")
         yield VerticalScroll(id="bpage")
@@ -286,6 +303,26 @@ class BrowserView(Vertical):
     @property
     def api(self) -> Api:
         return self.app.api  # type: ignore[attr-defined]
+
+    @property
+    def identify(self) -> bool:
+        return self.query_one("#bidentify", Checkbox).value
+
+    async def download(self, node: str, path: str) -> None:
+        """Fetch a file of a node and save it under ~/Downloads (or the current folder); never overwrites."""
+        status = self.query_one("#bstatus", Static)
+        status.update(f"Downloading {path.rsplit('/', 1)[-1]} … (can take a while)")
+        try:
+            name, data = await self.api.download(node, path, self.identify)
+        except ApiError as exc:
+            status.update(f"{node}:{self.path}")
+            self.app.notify(
+                "This node has not been announced to us yet – try again in a moment." if exc.code == "unknown_destination"
+                else f"Download failed: {exc.detail or exc.code}", severity="error")
+            return
+        target = save_download(name, data)
+        status.update(f"{node}:{self.path}")
+        self.app.notify(f"Saved {target} ({len(data)} B)")
 
     def values(self) -> dict[str, str]:
         """Current values of the page's input fields (checked checkboxes/radios give their value)."""
@@ -310,7 +347,7 @@ class BrowserView(Vertical):
         status = self.query_one("#bstatus", Static)
         status.update("Opening a link to the node … (can take up to a minute)")
         try:
-            page = await self.api.browse(node, path, fields, variables)
+            page = await self.api.browse(node, path, fields, variables, self.identify)
         except ApiError as exc:
             status.update(
                 "This node has not been announced to us yet. A path request was sent – press ↻ in a moment."
@@ -343,6 +380,8 @@ class BrowserView(Vertical):
         kind, a, b = micron.resolve_link(event.value, self.node)
         if kind == "page":
             await self.open(a, b)
+        elif kind == "file":
+            await self.download(a, b)
         else:
             self.app.notify("Address must look like <32 hex>:/page/index.mu", severity="error")
 
@@ -362,6 +401,7 @@ class PluginPage(VerticalScroll):
     def __init__(self, plugin: str, path: str, **kw: Any) -> None:
         super().__init__(**kw)
         self.plugin, self.path = plugin, path
+        self._timer: Any = None
 
     async def load(self, page: dict | None = None) -> None:
         api: Api = self.app.api  # type: ignore[attr-defined]
@@ -371,13 +411,35 @@ class PluginPage(VerticalScroll):
             page = {"children": [{"type": "text", "text": f"Cannot load page: {exc.detail or exc.code}"}]}
         await self.remove_children()
         await self.mount(*build_page(page))
+        if self._timer:
+            self._timer.stop()
+            self._timer = None
+        if (seconds := page.get("refresh_seconds") or 0) > 0:      # live values: the core asks for a reload
+            self._timer = self.set_timer(max(1, seconds), self._tick)
+
+    async def _tick(self) -> None:
+        """Timed reload; skipped (and retried) while the person is typing into a field of the page."""
+        focused = self.app.focused
+        if focused is not None and self in focused.ancestors:
+            self._timer = self.set_timer(2, self._tick)
+            return
+        await self.load()
+
+    @on(Button.Pressed, ".pg-button")
+    async def _button(self, event: Button.Pressed) -> None:
+        event.stop()
+        if isinstance(event.button, ActionButton):
+            await self._run(event.button.node.get("action", ""), dict(event.button.node.get("values") or {}))
 
     @on(FormView.Submitted)
     async def _submit(self, event: FormView.Submitted) -> None:
         event.stop()
+        await self._run(event.action, event.values)
+
+    async def _run(self, action: str, values: dict) -> None:
         api: Api = self.app.api  # type: ignore[attr-defined]
         try:
-            result = await api.plugin_action(self.plugin, event.action, event.values)
+            result = await api.plugin_action(self.plugin, action, values)
         except ApiError as exc:
             self.app.notify(exc.detail or exc.code, title="Plugin", severity="error")
             return
@@ -414,6 +476,12 @@ class ConfigView(VerticalScroll):
             yield Button("Delete", id="delpage")
             yield Input(placeholder="new page, e.g. about.mu", id="newpage")
             yield Button("New page", id="newpagebtn")
+        yield Label("Files (offered for download at /file/<name>, max 500 kB each)")
+        yield DataTable(id="filetable", cursor_type="row")
+        with Horizontal(classes="btnrow"):
+            yield Input(placeholder="path of a local file to offer", id="newfile")
+            yield Button("Add file", id="addfile")
+            yield Button("Delete file", id="delfile")
         yield Label("Propagation node", classes="panel-title")
         yield Static("", id="propinfo")
         yield Button("Sync messages", id="sync")
@@ -455,6 +523,23 @@ class ConfigView(VerticalScroll):
         for p in pages:
             table.add_row(p["name"], f"{p['size']} B", key=p["name"])
         table.styles.height = min(len(pages), 8) + 2
+        try:
+            files = await self.api.node_files()
+        except ApiError:                                   # core older than the file API: keep the rest working
+            files = []
+        ftable = self.query_one("#filetable", DataTable)
+        ftable.clear(columns=not ftable.columns)
+        if not ftable.columns:
+            ftable.add_columns("File", "Size")
+        for f in files:
+            ftable.add_row(f["name"], f"{f['size']} B", key=f["name"])
+        ftable.styles.height = min(len(files), 8) + 2
+
+    def selected_file(self) -> str | None:
+        table = self.query_one("#filetable", DataTable)
+        if not table.row_count:
+            return None
+        return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
     def selected_page(self) -> str | None:
         table = self.query_one("#pagetable", DataTable)
@@ -517,6 +602,20 @@ class ConfigView(VerticalScroll):
                 return
             elif bid == "delpage" and (page := self.selected_page()):
                 await self.api.delete_node_page(page); self.app.notify(f"Deleted {page}")
+            elif bid == "addfile":
+                box = self.query_one("#newfile", Input)
+                src = Path(box.value.strip()).expanduser()
+                if not src.is_file():
+                    self.app.notify("No such file", severity="error")
+                    return
+                if src.stat().st_size > 500_000:
+                    self.app.notify("File too large (max 500 kB)", severity="error")
+                    return
+                await self.api.put_node_file(src.name, src.read_bytes())
+                box.value = ""
+                self.app.notify(f"Offering {src.name}")
+            elif bid == "delfile" and (fname := self.selected_file()):
+                await self.api.delete_node_file(fname); self.app.notify(f"Deleted {fname}")
             elif bid == "newpagebtn":
                 name = self.query_one("#newpage", Input).value.strip()
                 if name:
@@ -524,7 +623,7 @@ class ConfigView(VerticalScroll):
                     self.query_one("#newpage", Input).value = ""
                     self.edit_page(name, ">" + name[:-3] + "\n\n")
                 return
-        except (ApiError, ValueError) as exc:
+        except (ApiError, ValueError, OSError) as exc:
             self.app.notify(getattr(exc, "detail", "") or str(exc), severity="error")
         await self.reload()
 
@@ -619,6 +718,8 @@ class SamvadaTui(App):
             if name == "lxmf.received" and data.get("peer") != conv.peer:
                 who = conv.names.get(data.get("peer", "")) or short(data.get("peer", "?" * 12))
                 self.notify(f"New message from {who}")
+        elif name == "announce.sent":
+            await self.refresh_topbar()          # the core announced itself: readiness / node info may have changed
         elif name == "announce.received" and not self._net_pending:
             self._net_pending = True
             self.set_timer(2.0, self._net_refresh)
@@ -759,6 +860,8 @@ class SamvadaTui(App):
             fields, variables = micron.link_request(link, browser.values())
             self.action_tab("web")
             await browser.open(a, b, fields, variables)
+        elif kind == "file":
+            await browser.download(a, b)
         elif kind == "lxmf":
             await self.open_conversation(a)
         else:
@@ -769,6 +872,9 @@ class SamvadaTui(App):
         if kind == "page":
             self.action_tab("web")
             await self.query_one(BrowserView).open(a, b)
+        elif kind == "file":
+            self.action_tab("web")
+            await self.query_one(BrowserView).download(a, b)
         elif kind == "lxmf":
             await self.open_conversation(a)
         else:
