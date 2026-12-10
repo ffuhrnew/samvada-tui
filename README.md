@@ -24,8 +24,8 @@ itself follows with the core's page-browser API.
     pip install -e ".[dev]"      # also installs the core from GitHub (main) for the tests
     pytest
 
-The tests start the real core API with a fake Reticulum engine (`tests/conftest.py`) and drive the TUI
-with Textual's pilot. `tests/plugins/ping` is a copy of the core's example plugin, used as a fixture.
+The tests start the real core API with a fake Reticulum engine (`samvada.testing` from the core package,
+including its bundled `ping` example plugin) and drive the TUI with Textual's pilot.
 
 Layout:
 

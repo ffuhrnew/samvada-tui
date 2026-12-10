@@ -8,12 +8,12 @@ pytest.importorskip("textual")
 from aiohttp.test_utils import TestServer
 from textual.widgets import DataTable, Input, RichLog, Switch, TabbedContent
 
-from conftest import build_app, run
+from samvada.testing import KNOWN_PEER, build_app, run
 from samvada.api import create_app
 from samvada_tui.micron import parse, plain
 from samvada_tui.app import ConversationsView, NetworkView, PluginPage, SamvadaTui
 
-PEER = "c" * 32
+PEER = KNOWN_PEER
 
 
 def with_tui(tmp_path, fn):
