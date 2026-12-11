@@ -293,3 +293,20 @@ def test_browser_shows_progress_and_stops_a_download(tmp_path, monkeypatch):
         assert browser.transfer is None and browser.query_one("#bstop").disabled is True
         assert not list(tmp_path.glob("big.bin*"))                            # nothing was saved
     with_tui(tmp_path, t)
+
+
+def test_action_keys_work_while_a_text_field_has_focus(tmp_path):
+    """Text fields own Ctrl+A/E/X (home, end, cut); the app's actions must still be reachable from them."""
+    async def t(app, pilot, core):
+        app.action_tab("net")
+        await pilot.pause(0.3)
+        app.query_one("#q", Input).focus()
+        await pilot.pause(0.2)
+        bound = {b.key for b in SamvadaTui.BINDINGS}
+        assert {"f5", "f6", "f7", "f8", "f9"} <= bound
+        assert not ({"ctrl+a", "ctrl+e", "ctrl+x"} & bound)          # a focused Input would swallow them
+        assert not getattr(core.engine, "announced", False)
+        await pilot.press("f8")                                         # announce, while a text field has focus
+        await pilot.pause(0.5)
+        assert core.engine.announced is True
+    with_tui(tmp_path, t)

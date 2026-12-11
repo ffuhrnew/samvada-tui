@@ -708,11 +708,16 @@ class SamvadaTui(App):
         Binding("f2", "tab('net')", "Network"),
         Binding("f3", "tab('cfg')", "Settings"),
         Binding("f4", "tab('web')", "Pages"),
-        Binding("ctrl+n", "new_conversation", "New"),
-        Binding("ctrl+e", "rename", "Rename"),
-        Binding("ctrl+x", "delete_conversation", "Delete"),
-        Binding("ctrl+a", "announce", "Announce"),
-        Binding("ctrl+s", "save_node", "Save node"),
+        # Actions sit on F-keys because a focused text field (almost always the case in a chat) owns Ctrl+A/E/X/K/U
+        # for editing (home, end, cut, ...) and would swallow them. Ctrl+N and Ctrl+S are not used by text fields,
+        # so they stay as hidden aliases.
+        Binding("f5", "new_conversation", "New"),
+        Binding("ctrl+n", "new_conversation", "New", show=False),
+        Binding("f6", "rename", "Rename"),
+        Binding("f7", "delete_conversation", "Delete"),
+        Binding("f8", "announce", "Announce"),
+        Binding("f9", "save_node", "Save node"),
+        Binding("ctrl+s", "save_node", "Save node", show=False),
         Binding("escape", "stop_transfer", "Stop load", show=False),
         Binding("ctrl+q", "quit", "Quit"),
     ]

@@ -8,4 +8,4 @@
 - Test: `pip install -e ".[dev]" && pytest`.
 - Shared test containers: TUI uses samvada-two (10.10.10.213:8000). Status of this repo: OpenCloud `/samvada/samvada-tui.md` (front-end instance space; the core plan lives elsewhere).
 - Done with core API 1.0.0 (main 3b09c19): file downloads (~/Downloads), identify checkbox, own node files, new plugin UI nodes, select/multiline/password fields, refresh_seconds, announce.sent.
-- Known TODOs: shortcuts vs. focused input field, colours/theme, command palette.
+- Done: actions on F5–F9 (a focused Input owns Ctrl+A/E/X); Textual's built-in command palette (Ctrl+P) also switches themes. Known TODOs: own colour scheme, help screen.

@@ -16,8 +16,9 @@ so it can run on another machine than the core and be replaced by any other fron
 
 Conversations (F1), network/announce list (F2), settings (F3) with your own node (second name, page editor) and
 the plugin switches, NomadNet page browser (F4: click links, fill in the fields under the page, ← back, ↻ reload);
-every enabled plugin page gets its own tab. Ctrl+N new conversation, Ctrl+E rename, Ctrl+X delete, Ctrl+A announce,
-Ctrl+S save node to the directory (in the page editor: save), Ctrl+Q quit. On a network row, Enter opens a chat,
+every enabled plugin page gets its own tab. F5 (or Ctrl+N) new conversation, F6 rename, F7 delete, F8 announce,
+F9 (or Ctrl+S) save node to the directory (in the page editor: Ctrl+S saves), Ctrl+Q quit. Esc stops a running page load.
+These actions are on F-keys because a focused text field uses Ctrl+A/E/X for editing. On a network row, Enter opens a chat,
 a node's page or sets the propagation node.
 
 ## Develop
