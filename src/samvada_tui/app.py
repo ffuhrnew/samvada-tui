@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -298,11 +299,14 @@ class BrowserView(Vertical):
         self.path = "/page/index.mu"
         self.history: list[tuple[str, str]] = []
         self.inputs: list[micron.Input] = []
+        self.transfer: str | None = None       # id of the fetch that is running now (API 1.1.0 progress / abort)
+        self.what = ""                          # what that fetch is, for the status line
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="browserbar"):
             yield Button("←", id="bback")
             yield Button("↻", id="breload")
+            yield Button("✕", id="bstop", disabled=True)     # stops the running fetch (also Esc)
             yield Checkbox("Identify", id="bidentify")      # tell the node who we are (Reticulum link.identify)
             yield Input(placeholder="node hash:/page/index.mu – Enter opens", id="addr")
         yield Static("Open a node from the Network list (Nodes) or enter an address above.", id="bstatus", classes="hint")
@@ -317,18 +321,45 @@ class BrowserView(Vertical):
     def identify(self) -> bool:
         return self.query_one("#bidentify", Checkbox).value
 
+    def begin_transfer(self, what: str) -> str:
+        """Start tracking one fetch: our own id lets the core send progress events and lets ✕ / Esc abort it."""
+        self.transfer = "tui-" + uuid.uuid4().hex[:16]          # only A-Za-z0-9_- , at most 64 characters
+        self.what = what
+        self.query_one("#bstop", Button).disabled = False
+        return self.transfer
+
+    def end_transfer(self) -> None:
+        self.transfer = None
+        self.query_one("#bstop", Button).disabled = True
+
+    def on_progress(self, data: dict) -> None:
+        """`transfer.progress` event from the core (0..1); other fetches (other front ends) are ignored."""
+        if self.transfer and data.get("transfer") == self.transfer:
+            pct = int(max(0.0, min(1.0, float(data.get("progress") or 0))) * 100)
+            bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+            self.query_one("#bstatus", Static).update(f"{self.what}  {bar} {pct} %   (✕ or Esc stops)")
+
+    async def stop_transfer(self) -> None:
+        """Abort the running fetch; the pending request then ends with `cancelled` and says so itself."""
+        if self.transfer:
+            await self.api.abort(self.transfer)
+
     async def download(self, node: str, path: str) -> None:
         """Fetch a file of a node and save it under ~/Downloads (or the current folder); never overwrites."""
         status = self.query_one("#bstatus", Static)
-        status.update(f"Downloading {path.rsplit('/', 1)[-1]} … (can take a while)")
+        status.update(f"Downloading {path.rsplit('/', 1)[-1]} … (can take a while; ✕ or Esc stops)")
+        transfer = self.begin_transfer(f"Downloading {path.rsplit('/', 1)[-1]}")
         try:
-            name, data = await self.api.download(node, path, self.identify)
+            name, data = await self.api.download(node, path, self.identify, transfer=transfer)
         except ApiError as exc:
             status.update(f"{node}:{self.path}")
             self.app.notify(
+                "Download cancelled." if exc.code == "cancelled" else
                 "This node has not been announced to us yet – try again in a moment." if exc.code == "unknown_destination"
-                else f"Download failed: {exc.detail or exc.code}", severity="error")
+                else f"Download failed: {exc.detail or exc.code}", severity="warning" if exc.code == "cancelled" else "error")
             return
+        finally:
+            self.end_transfer()
         target = save_download(name, data)
         status.update(f"{node}:{self.path}")
         self.app.notify(f"Saved {target} ({len(data)} B)")
@@ -348,23 +379,30 @@ class BrowserView(Vertical):
         return out
 
     async def open(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None,
-                   remember: bool = True) -> None:
+                   remember: bool = True, refresh: bool = False) -> None:
+        """Load a page. `refresh` (the ↻ button) makes the core ask the node again instead of using its page cache."""
         if remember and self.node and (self.node, self.path) != (node, path):
             self.history.append((self.node, self.path))
         self.node, self.path = node, path
         self.query_one("#addr", Input).value = f"{node}:{path}"
         status = self.query_one("#bstatus", Static)
-        status.update("Opening a link to the node … (can take up to a minute)")
+        status.update("Opening a link to the node … (can take up to a minute; ✕ or Esc stops)")
+        transfer = self.begin_transfer("Loading page")
         try:
-            page = await self.api.browse(node, path, fields, variables, self.identify)
+            page = await self.api.browse(node, path, fields, variables, self.identify, refresh=refresh, transfer=transfer)
         except ApiError as exc:
             status.update(
+                "Cancelled." if exc.code == "cancelled" else
                 "This node has not been announced to us yet. A path request was sent – press ↻ in a moment."
                 if exc.code == "unknown_destination" else
                 f"The node is not reachable right now ({exc.code})." if exc.code in ("no_path", "no_link") else
                 f"Could not load the page: {exc.detail or exc.code}")
             return
-        status.update(f"{node}:{path}")
+        finally:
+            self.end_transfer()
+        # API 1.1.0: a page the core already had is marked; ↻ fetches it fresh
+        note = f"   (cached, {int(page.get('age') or 0)} s old – ↻ loads it again)" if page.get("cached") else ""
+        status.update(f"{node}:{path}{note}")
         await self.show(page.get("content", ""))
 
     async def show(self, content: str) -> None:
@@ -403,7 +441,11 @@ class BrowserView(Vertical):
     @on(Button.Pressed, "#breload")
     async def reload_page(self) -> None:
         if self.node:
-            await self.open(self.node, self.path, remember=False)
+            await self.open(self.node, self.path, remember=False, refresh=True)
+
+    @on(Button.Pressed, "#bstop")
+    async def stop_button(self) -> None:
+        await self.stop_transfer()
 
 
 class PluginPage(VerticalScroll):
@@ -671,6 +713,7 @@ class SamvadaTui(App):
         Binding("ctrl+x", "delete_conversation", "Delete"),
         Binding("ctrl+a", "announce", "Announce"),
         Binding("ctrl+s", "save_node", "Save node"),
+        Binding("escape", "stop_transfer", "Stop load", show=False),
         Binding("ctrl+q", "quit", "Quit"),
     ]
 
@@ -727,6 +770,8 @@ class SamvadaTui(App):
             if name == "lxmf.received" and data.get("peer") != conv.peer:
                 who = conv.names.get(data.get("peer", "")) or short(data.get("peer", "?" * 12))
                 self.notify(f"New message from {who}")
+        elif name == "transfer.progress":
+            self.query_one(BrowserView).on_progress(data)
         elif name == "announce.sent":
             await self.refresh_topbar()          # the core announced itself: readiness / node info may have changed
         elif name == "announce.received" and not self._net_pending:
@@ -840,6 +885,9 @@ class SamvadaTui(App):
             self.query_one("#msgs", RichLog).clear()
             self.query_one("#compose", Input).disabled = True
             await conv.reload()
+
+    async def action_stop_transfer(self) -> None:
+        await self.query_one(BrowserView).stop_transfer()
 
     async def action_announce(self) -> None:
         try:

@@ -1,4 +1,5 @@
 """Text UI against the real API (fake engine, so no Reticulum needed)."""
+import asyncio
 import time
 
 import pytest
@@ -136,7 +137,7 @@ def test_page_browser_follows_links_with_fields(tmp_path):
         e.remote_pages[(NODE, "/page/hi.mu")] = b">Hi page\nYou were greeted."
         calls = []
         orig = e.fetch_page
-        e.fetch_page = lambda n, p, f=None, v=None, *rest: (calls.append((p, f, v)), orig(n, p, f, v, *rest))[1]
+        e.fetch_page = lambda n, p, f=None, v=None, *rest, **kw: (calls.append((p, f, v)), orig(n, p, f, v, *rest, **kw))[1]
         await app.action_open_link(f"{NODE}:/page/index.mu")
         await pilot.pause(0.5)
         browser = app.query_one(BrowserView)
@@ -240,4 +241,55 @@ def test_own_node_files(tmp_path):
         assert [f["name"] for f in await api.node_files()] == ["hello.txt"]
         await api.delete_node_file("hello.txt")
         assert await api.node_files() == []
+    with_tui(tmp_path, t)
+
+
+def test_browser_cache_note_and_reload_refreshes(tmp_path):
+    """API 1.1.0: a cached page is marked with its age; the reload button fetches it again instead of the cache."""
+    async def t(app, pilot, core):
+        e = core.engine
+        e.remote_pages[(NODE, "/page/index.mu")] = b">Cached page"
+        await app.action_open_link(f"{NODE}:/page/index.mu")
+        await pilot.pause(0.5)
+        browser = app.query_one(BrowserView)
+        assert "cached" not in str(browser.query_one("#bstatus").render())
+        assert e.fetch_count == 1
+        await browser.open(NODE, "/page/index.mu", remember=False)          # same page again: from the core's cache
+        status = str(browser.query_one("#bstatus").render())
+        assert "cached" in status and e.fetch_count == 1
+        await browser.reload_page()                                            # the ↻ button: refresh=1
+        assert e.fetch_count == 2
+        assert "cached" not in str(browser.query_one("#bstatus").render())
+    with_tui(tmp_path, t)
+
+
+def test_browser_shows_progress_and_stops_a_download(tmp_path, monkeypatch):
+    """A running download shows `transfer.progress`; ✕ / Esc aborts it through DELETE /transfers/{id}."""
+    import threading
+    from samvada.errors import BrowseError
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    async def t(app, pilot, core):
+        started = threading.Event()
+
+        def slow(node, path, fields=None, variables=None, identify=False, file=False, on_progress=None, cancel=None):
+            if on_progress:
+                on_progress(0.5)
+            started.set()
+            if cancel.wait(10):
+                raise BrowseError("cancelled", "The transfer was cancelled.")
+            raise BrowseError("request_failed", "timeout")
+
+        core.engine.fetch_page = slow
+        browser = app.query_one(BrowserView)
+        task = asyncio.ensure_future(browser.download(NODE, "/file/big.bin"))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5)
+        await pilot.pause(0.5)
+        assert "50 %" in str(browser.query_one("#bstatus").render())
+        assert browser.query_one("#bstop").disabled is False
+        await pilot.press("escape")                                           # app-level binding
+        await asyncio.wait_for(task, 5)
+        assert browser.transfer is None and browser.query_one("#bstop").disabled is True
+        assert not list(tmp_path.glob("big.bin*"))                            # nothing was saved
     with_tui(tmp_path, t)

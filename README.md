@@ -40,9 +40,12 @@ Layout:
 
 ## Contract
 
-The API is defined by the core repo. Until API v1 is written down there (OpenAPI + event docs),
-the reference is the core's `src/samvada/api.py` on `main`. This repo must only use what the API offers;
-missing features are requested in the core, not worked around here.
+The API is defined by the core repo ([ffuhrnew/samvada](https://github.com/ffuhrnew/samvada)): `docs/api-v1.md` and
+`docs/openapi.json`. API v1 is frozen (only additive changes); this client is written against **API 1.1.0** and ignores
+unknown fields and events. Missing features are requested in the core, not worked around here.
+
+Page browser keys: `↻` loads the page again from the node (the core may otherwise answer from its page cache and the
+status line then says "cached, N s old"); `✕` or `Esc` stops a running page load or download.
 
 ## License
 

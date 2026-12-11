@@ -81,17 +81,31 @@ class Api:
 
     # -- page browser: blocks while Reticulum opens a link (up to about a minute) --------------
     async def browse(self, node: str, path: str, fields: dict | None = None, variables: dict | None = None,
-                     identify: bool = False):
-        """`identify` makes the core tell the node who we are (Reticulum link.identify) before the request."""
+                     identify: bool = False, refresh: bool = False, transfer: str | None = None):
+        """`identify` makes the core tell the node who we are (Reticulum link.identify) before the request.
+        `refresh` skips the core's page cache (API 1.1.0); `transfer` is our own id for progress events and abort.
+        The answer carries `cached` and `age` (seconds) since API 1.1.0; older cores leave them out."""
         if fields or variables:
             return await self.request("POST", f"/api/v1/pages/{node}",
                                       {"path": path, "fields": fields or {}, "vars": variables or {},
-                                       "identify": identify}, timeout=90)
-        return await self.request("GET", f"/api/v1/pages/{node}", path=path, identify=1 if identify else None, timeout=90)
+                                       "identify": identify, **({"transfer": transfer} if transfer else {})}, timeout=90)
+        return await self.request("GET", f"/api/v1/pages/{node}", path=path, identify=1 if identify else None,
+                                  refresh=1 if refresh else None, transfer=transfer, timeout=90)
 
-    async def download(self, node: str, path: str, identify: bool = False) -> tuple[str, bytes]:
+    async def abort(self, transfer: str) -> bool:
+        """Stop a running page/file fetch (API 1.1.0). False if it was already over or the core is too old."""
+        try:
+            await self.request("DELETE", f"/api/v1/transfers/{quote(transfer, safe='')}")
+            return True
+        except ApiError as exc:
+            if exc.code in ("not_found", "unreachable") or exc.status in (404, 405):
+                return False
+            raise
+
+    async def download(self, node: str, path: str, identify: bool = False,
+                       transfer: str | None = None) -> tuple[str, bytes]:
         """File of a remote node (up to 10 MB, held in memory by the core). Returns (suggested name, bytes)."""
-        params = {"path": path, **({"identify": 1} if identify else {})}
+        params = {"path": path, **({"identify": 1} if identify else {}), **({"transfer": transfer} if transfer else {})}
         try:
             async with self.session().get(self.base + f"/api/v1/files/{node}", params=params,
                                           timeout=aiohttp.ClientTimeout(total=300)) as r:
